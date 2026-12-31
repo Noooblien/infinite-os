@@ -189,6 +189,16 @@ class IncusEngine(OsEngine):
         distro_family: str,
         guest_user: str = "infinite",
     ) -> list[str]:
+        if distro_family == "alpine":
+            return [
+                "incus",
+                "exec",
+                self.instance_name(os_id),
+                "--",
+                "sh",
+                "-c",
+                f"command -v bash >/dev/null 2>&1 || apk add --no-cache bash; exec bash /tmp/infiniteos-provision.sh {distro_family} {guest_user}",
+            ]
         return [
             "incus",
             "exec",

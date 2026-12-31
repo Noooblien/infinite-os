@@ -453,6 +453,26 @@ class InfiniteOsWindow(Adw.ApplicationWindow):
                             return
                         family = distro_family_for_entry(entry)
                         self._set_status(
+                            f"Waiting for network inside {entry.name}...",
+                            0.65,
+                        )
+                        for _ in range(20):
+                            dns_ok = run_engine_command(
+                                [
+                                    "incus",
+                                    "exec",
+                                    engine.instance_name(entry.os_id),
+                                    "--",
+                                    "sh",
+                                    "-c",
+                                    "getent hosts dl-cdn.alpinelinux.org >/dev/null 2>&1 || getent hosts deb.debian.org >/dev/null 2>&1 || getent hosts http.kali.org >/dev/null 2>&1",
+                                ]
+                            ).ok
+                            if dns_ok:
+                                break
+                            import time as _time
+                            _time.sleep(0.5)
+                        self._set_status(
                             f"First-time setup: installing {entry.name} desktop (2-5 min)...",
                             0.72,
                         )

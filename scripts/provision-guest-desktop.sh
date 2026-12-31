@@ -40,7 +40,7 @@ case "${DISTRO_FAMILY}" in
     zypper --non-interactive install Mesa-vulkan-device-select xauth dbus-1-x11 sudo psmisc
     ;;
   alpine)
-    apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 xauth mesa-dri-gallium sudo bash
+    apk add --no-cache xfce4 xfce4-terminal dbus dbus-x11 xauth mesa-dri-gallium sudo bash shadow font-dejavu
     ;;
   *)
     echo "Unsupported distro family: ${DISTRO_FAMILY}" >&2
