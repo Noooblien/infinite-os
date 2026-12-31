@@ -10,7 +10,25 @@ from pathlib import Path
 
 from .catalog import OsEntry
 from .config import validate_safe_id
+from .display import build_guest_session_shell_command, get_x11_socket_path
 from .storage import check_start_disk_headroom, get_instance_paths, validate_allocation_gb
+
+
+def distro_family_for_entry(entry: OsEntry) -> str:
+    """Map an OsEntry to the provisioning script distro family name."""
+    prefix = entry.os_id.split("-", 1)[0]
+    mapping = {
+        "kali": "kali",
+        "debian": "debian",
+        "ubuntu": "ubuntu",
+        "mint": "mint",
+        "archlinux": "arch",
+        "cachyos": "cachyos",
+        "fedora": "fedora",
+        "opensuse": "opensuse",
+        "alpine": "alpine",
+    }
+    return mapping.get(prefix, "debian")
 
 
 @dataclass(frozen=True)
@@ -101,8 +119,106 @@ class IncusEngine(OsEngine):
             f"root,size={quota_gb}GiB",
         ]
 
+    def exists_command(self, os_id: str) -> list[str]:
+        return ["incus", "info", self.instance_name(os_id)]
+
+    def snapshot_exists_command(self, os_id: str, name: str = "clean") -> list[str]:
+        return ["incus", "snapshot", "show", self.instance_name(os_id), name]
+
     def clean_snapshot_command(self, os_id: str) -> list[str]:
         return ["incus", "snapshot", "create", self.instance_name(os_id), "clean"]
+
+    def device_remove_command(self, os_id: str, device_name: str) -> list[str]:
+        return ["incus", "config", "device", "remove", self.instance_name(os_id), device_name]
+
+    def gpu_device_command(self, os_id: str) -> list[str]:
+        return [
+            "incus",
+            "config",
+            "device",
+            "add",
+            self.instance_name(os_id),
+            "gpu",
+            "gpu",
+            "mode=0666",
+        ]
+
+    def x11_proxy_device_command(self, os_id: str, display_num: str = ":42") -> list[str]:
+        sock_path = str(get_x11_socket_path(display_num))
+        clean_num = display_num.lstrip(":").split(".", 1)[0]
+        return [
+            "incus",
+            "config",
+            "device",
+            "add",
+            self.instance_name(os_id),
+            f"x11-{clean_num}",
+            "proxy",
+            "bind=container",
+            f"connect=unix:{sock_path}",
+            f"listen=unix:{sock_path}",
+            "mode=0666",
+        ]
+
+    def wait_ready_command(self, os_id: str) -> list[str]:
+        return ["incus", "exec", self.instance_name(os_id), "--", "true"]
+
+    def is_provisioned_command(self, os_id: str) -> list[str]:
+        return [
+            "incus",
+            "exec",
+            self.instance_name(os_id),
+            "--",
+            "test",
+            "-f",
+            "/etc/infiniteos-provisioned",
+        ]
+
+    def push_provision_script_command(self, os_id: str, script_path: Path) -> list[str]:
+        return [
+            "incus",
+            "file",
+            "push",
+            str(script_path),
+            f"{self.instance_name(os_id)}/tmp/infiniteos-provision.sh",
+        ]
+
+    def run_provision_command(
+        self,
+        os_id: str,
+        distro_family: str,
+        guest_user: str = "infinite",
+    ) -> list[str]:
+        return [
+            "incus",
+            "exec",
+            self.instance_name(os_id),
+            "--",
+            "bash",
+            "/tmp/infiniteos-provision.sh",
+            distro_family,
+            guest_user,
+        ]
+
+    def guest_desktop_command(
+        self,
+        os_id: str,
+        display_env: dict[str, str],
+        desktop_profile: str = "xfce",
+        guest_user: str = "infinite",
+    ) -> list[str]:
+        shell_cmd = build_guest_session_shell_command(display_env, desktop_profile)
+        return [
+            "incus",
+            "exec",
+            self.instance_name(os_id),
+            "--",
+            "su",
+            "-",
+            guest_user,
+            "-c",
+            shell_cmd,
+        ]
 
     def start_command(self, os_id: str) -> list[str]:
         return ["incus", "start", self.instance_name(os_id)]

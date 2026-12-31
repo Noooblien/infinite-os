@@ -17,8 +17,13 @@ from infiniteos.catalog import (
     validate_tar_member_safety,
 )
 from infiniteos.config import probe_host_health, validate_safe_id
-from infiniteos.display import build_nested_display_plan
-from infiniteos.engine import IncusEngine, NspawnEngine
+from infiniteos.display import (
+    build_guest_session_shell_command,
+    build_nested_display_plan,
+    get_x11_socket_path,
+    supervise_display_and_guest,
+)
+from infiniteos.engine import IncusEngine, NspawnEngine, distro_family_for_entry
 from infiniteos.freezer import current_process_in_slice, set_host_apps_sleep
 from infiniteos.storage import (
     build_overlay_mount_options,
@@ -163,10 +168,37 @@ class TestFreezerAndDisplay(unittest.TestCase):
         xfce_plan = build_nested_display_plan("kali-current", "xfce", compositor="Xwayland")
         self.assertEqual(xfce_plan.compositor, "Xwayland")
         self.assertIn("-fullscreen", xfce_plan.launch_argv)
+        self.assertNotIn("-noreset", xfce_plan.launch_argv)
+        self.assertEqual(xfce_plan.socket_path, get_x11_socket_path(":42"))
 
         labwc_plan = build_nested_display_plan("archlinux-current", "plasma", compositor="labwc")
         self.assertEqual(labwc_plan.compositor, "labwc")
         self.assertEqual(labwc_plan.display_env["WAYLAND_DISPLAY"], "wayland-infinite-archlinux-current")
+
+    def test_guest_session_shell_command_and_supervision(self) -> None:
+        cmd = build_guest_session_shell_command({"DISPLAY": ":42", "XAUTHORITY": ""}, "xfce")
+        self.assertIn("DISPLAY=:42", cmd)
+        self.assertIn("dbus-run-session startxfce4", cmd)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sock = Path(tmp) / "X42"
+            sock.write_text("", encoding="utf-8")
+            # Guest exits immediately -> display sleep process gets terminated.
+            out_guest = supervise_display_and_guest(
+                ("sleep", "10"),
+                ["true"],
+                socket_path=sock,
+                poll_s=0.05,
+            )
+            self.assertEqual(out_guest.ended_by, "guest")
+            # Display exits immediately -> guest sleep process gets terminated.
+            out_disp = supervise_display_and_guest(
+                ("true",),
+                ["sleep", "10"],
+                socket_path=sock,
+                poll_s=0.05,
+            )
+            self.assertEqual(out_disp.ended_by, "display")
 
 
 class TestEnginesAndHostProbe(unittest.TestCase):
@@ -187,6 +219,31 @@ class TestEnginesAndHostProbe(unittest.TestCase):
             ],
         )
         self.assertEqual(eng.reset_command("kali-current"), ["incus", "snapshot", "restore", "ios-kali-current", "clean"])
+        self.assertEqual(distro_family_for_entry(kali), "kali")
+        self.assertEqual(
+            eng.gpu_device_command("kali-current"),
+            ["incus", "config", "device", "add", "ios-kali-current", "gpu", "gpu", "mode=0666"],
+        )
+        self.assertEqual(
+            eng.x11_proxy_device_command("kali-current", ":42"),
+            [
+                "incus",
+                "config",
+                "device",
+                "add",
+                "ios-kali-current",
+                "x11-42",
+                "proxy",
+                "bind=container",
+                "connect=unix:/tmp/.X11-unix/X42",
+                "listen=unix:/tmp/.X11-unix/X42",
+                "mode=0666",
+            ],
+        )
+        guest_cmd = eng.guest_desktop_command("kali-current", {"DISPLAY": ":42", "XAUTHORITY": ""}, "xfce")
+        self.assertEqual(guest_cmd[:6], ["incus", "exec", "ios-kali-current", "--", "su", "-"])
+        self.assertEqual(guest_cmd[6], "infinite")
+        self.assertIn("startxfce4", guest_cmd[8])
 
     def test_nspawn_commands(self) -> None:
         eng = NspawnEngine()

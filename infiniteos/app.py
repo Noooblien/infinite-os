@@ -31,10 +31,11 @@ from .config import (  # noqa: E402
     HostHealth,
     probe_host_health,
 )
-from .display import build_nested_display_plan  # noqa: E402
+from .display import build_nested_display_plan, supervise_display_and_guest  # noqa: E402
 from .engine import (  # noqa: E402
     IncusEngine,
     NspawnEngine,
+    distro_family_for_entry,
     run_engine_command,
     select_best_engine,
 )
@@ -348,7 +349,32 @@ class InfiniteOsWindow(Adw.ApplicationWindow):
         freeze_apps = self.sleep_row.get_active()
         reclaim = self.reclaim_row.get_active()
 
+        def _find_provision_script() -> Path | None:
+            for candidate in (
+                Path(__file__).resolve().parent.parent / "scripts" / "provision-guest-desktop.sh",
+                Path("/usr/local/lib/infinite-os/scripts/provision-guest-desktop.sh"),
+                Path.home() / ".local" / "lib" / "infinite-os" / "scripts" / "provision-guest-desktop.sh",
+            ):
+                if candidate.is_file():
+                    return candidate
+            return None
+
+        def _format_incus_error(msg: str) -> str:
+            low = msg.lower()
+            if "permission denied" in low and "unix.socket" in low:
+                return (
+                    "Incus access denied for this session. Log out and back in once "
+                    "so your 'incus-admin' group takes effect, then click Launch again."
+                )
+            return msg
+
         def _worker() -> None:
+            display_plan = build_nested_display_plan(entry.os_id, entry.desktop_profile)
+            x11_device_added = False
+            clean_num = display_plan.display_env.get("DISPLAY", ":42").lstrip(":").split(".", 1)[0]
+            x11_dev_name = f"x11-{clean_num}"
+            outcome_note = f"Returned safely to {self.health.os_name}."
+
             try:
                 if entry.engine == "container" and isinstance(engine, NspawnEngine):
                     self._set_status(f"Resolving official {entry.name} image...", 0.1)
@@ -371,47 +397,138 @@ class InfiniteOsWindow(Adw.ApplicationWindow):
                         ["pkexec", str(engine.helper_path), "prepare-image", entry.os_id, str(tarball)]
                     )
                     if not prep.ok:
-                        self._set_status(f"Image prep failed: {prep.message}")
+                        outcome_note = f"Image prep failed: {prep.message}"
                         return
 
                 create_res = engine.validate_create(entry, quota_gb)
                 if not create_res.ok:
-                    self._set_status(create_res.message)
+                    outcome_note = create_res.message
                     return
 
                 start_ok = engine.validate_start()
                 if not start_ok.ok:
-                    self._set_status(start_ok.message)
-                    return
-
-                self._set_status(f"Creating {quota_gb} GB workspace for {entry.name}...", 0.75)
-                res_create = run_engine_command(engine.create_command(entry, quota_gb))
-                if not res_create.ok and "already exists" not in res_create.message.lower():
-                    self._set_status(f"Create failed: {res_create.message}")
+                    outcome_note = start_ok.message
                     return
 
                 if isinstance(engine, IncusEngine):
-                    run_engine_command(engine.clean_snapshot_command(entry.os_id))
+                    exists_res = run_engine_command(engine.exists_command(entry.os_id))
+                    if not exists_res.ok:
+                        if "permission denied" in exists_res.message.lower():
+                            outcome_note = _format_incus_error(exists_res.message)
+                            return
+                        self._set_status(f"Downloading & creating {quota_gb} GB {entry.name}...", 0.3)
+                        res_create = run_engine_command(engine.create_command(entry, quota_gb))
+                        if not res_create.ok:
+                            outcome_note = f"Create failed: {_format_incus_error(res_create.message)}"
+                            return
 
-                if freeze_apps:
-                    sleep_res = set_host_apps_sleep(True, reclaim_ram=reclaim)
-                    if sleep_res.skipped_reason:
-                        self._set_status(f"Auto-sleep skipped: {sleep_res.skipped_reason}", 0.85)
+                    self._set_status(f"Starting {entry.name} container...", 0.55)
+                    res_start = run_engine_command(engine.start_command(entry.os_id))
+                    if not res_start.ok and "already running" not in res_start.message.lower():
+                        outcome_note = f"Start failed: {_format_incus_error(res_start.message)}"
+                        return
 
-                self._set_status(f"Launching {entry.name} fullscreen...", 0.95)
-                res_start = run_engine_command(engine.start_command(entry.os_id))
-                if not res_start.ok:
+                    # Wait briefly until systemd/exec inside the container is ready.
+                    ready = False
+                    for _ in range(30):
+                        if run_engine_command(engine.wait_ready_command(entry.os_id)).ok:
+                            ready = True
+                            break
+                        import time as _time
+                        _time.sleep(0.5)
+                    if not ready:
+                        outcome_note = f"{entry.name} container did not become ready in time."
+                        return
+
+                    # Attach Intel GPU render node idempotently.
+                    if entry.supports_native_gpu and Path("/dev/dri/renderD128").exists():
+                        run_engine_command(engine.device_remove_command(entry.os_id, "gpu"))
+                        run_engine_command(engine.gpu_device_command(entry.os_id))
+
+                    # Auto-provision desktop environment once on first launch.
+                    if not run_engine_command(engine.is_provisioned_command(entry.os_id)).ok:
+                        script_path = _find_provision_script()
+                        if script_path is None:
+                            outcome_note = "Missing provision-guest-desktop.sh script."
+                            return
+                        family = distro_family_for_entry(entry)
+                        self._set_status(
+                            f"First-time setup: installing {entry.name} desktop (2-5 min)...",
+                            0.72,
+                        )
+                        push_res = run_engine_command(
+                            engine.push_provision_script_command(entry.os_id, script_path)
+                        )
+                        if not push_res.ok:
+                            outcome_note = f"Failed to copy setup script: {push_res.message}"
+                            return
+                        prov_res = run_engine_command(
+                            engine.run_provision_command(entry.os_id, family, "infinite")
+                        )
+                        if not prov_res.ok:
+                            outcome_note = f"Desktop install failed: {prov_res.message}"
+                            return
+
+                    # Save a clean snapshot of the freshly provisioned desktop if none exists yet.
+                    if not run_engine_command(engine.snapshot_exists_command(entry.os_id, "clean")).ok:
+                        self._set_status(f"Saving clean reset snapshot for {entry.name}...", 0.88)
+                        run_engine_command(engine.clean_snapshot_command(entry.os_id))
+
+                    def _attach_x11_proxy() -> None:
+                        nonlocal x11_device_added
+                        display_num = display_plan.display_env.get("DISPLAY")
+                        if display_num:
+                            run_engine_command(engine.device_remove_command(entry.os_id, x11_dev_name))
+                            proxy_res = run_engine_command(
+                                engine.x11_proxy_device_command(entry.os_id, display_num)
+                            )
+                            if not proxy_res.ok:
+                                raise RuntimeError(f"Display socket attach failed: {proxy_res.message}")
+                            x11_device_added = True
+                        if freeze_apps:
+                            sleep_res = set_host_apps_sleep(True, reclaim_ram=reclaim)
+                            if sleep_res.skipped_reason:
+                                self._set_status(f"Auto-sleep skipped: {sleep_res.skipped_reason}", 0.94)
+
+                    guest_cmd = engine.guest_desktop_command(
+                        entry.os_id,
+                        display_plan.display_env,
+                        entry.desktop_profile,
+                        "infinite",
+                    )
+                    self._set_status(f"Opening {entry.name} fullscreen...", 0.96)
+                    outcome = supervise_display_and_guest(
+                        display_plan.launch_argv,
+                        guest_cmd,
+                        socket_path=display_plan.socket_path,
+                        before_guest_start=_attach_x11_proxy,
+                    )
+                    if outcome.ended_by == "error":
+                        outcome_note = f"{entry.name} display failed: {outcome.error}"
+                else:
+                    self._set_status(f"Creating {quota_gb} GB workspace for {entry.name}...", 0.75)
+                    res_create = run_engine_command(engine.create_command(entry, quota_gb))
+                    if not res_create.ok and "already exists" not in res_create.message.lower():
+                        outcome_note = f"Create failed: {res_create.message}"
+                        return
                     if freeze_apps:
-                        set_host_apps_sleep(False)
-                    self._set_status(f"Start failed: {res_start.message}")
-                    return
-
-                display_plan = build_nested_display_plan(entry.os_id, entry.desktop_profile)
-                subprocess.run(display_plan.launch_argv, check=False)
+                        sleep_res = set_host_apps_sleep(True, reclaim_ram=reclaim)
+                        if sleep_res.skipped_reason:
+                            self._set_status(f"Auto-sleep skipped: {sleep_res.skipped_reason}", 0.85)
+                    self._set_status(f"Launching {entry.name} fullscreen...", 0.95)
+                    res_start = run_engine_command(engine.start_command(entry.os_id))
+                    if not res_start.ok:
+                        outcome_note = f"Start failed: {res_start.message}"
+                        return
+                    subprocess.run(display_plan.launch_argv, check=False)
+            except Exception as exc:  # noqa: BLE001
+                outcome_note = f"Launch error: {exc}"
             finally:
+                if x11_device_added and isinstance(engine, IncusEngine):
+                    run_engine_command(engine.device_remove_command(entry.os_id, x11_dev_name))
                 if freeze_apps:
                     set_host_apps_sleep(False)
-                self._set_status(f"Returned safely to {self.health.os_name}.")
+                self._set_status(outcome_note)
 
         threading.Thread(target=_worker, daemon=True).start()
 

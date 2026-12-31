@@ -10,9 +10,16 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-TARGET_USER="${SUDO_USER:-$USER}"
+if [[ -n "${SUDO_USER:-}" ]]; then
+  TARGET_USER="${SUDO_USER}"
+elif [[ -n "${PKEXEC_UID:-}" ]]; then
+  TARGET_USER="$(id -un "${PKEXEC_UID}")"
+else
+  TARGET_USER="${USER}"
+fi
 
 echo "[1/5] Installing host container, filesystem, and nested display packages..."
+export DEBIAN_FRONTEND=noninteractive
 apt-get update
 apt-get install -y \
   incus \
@@ -28,9 +35,10 @@ apt-get install -y \
   gir1.2-adw-1
 
 echo "[2/5] Installing Infinite OS binaries and polkit rule..."
-install -d -m 0755 /var/lib/infinite-os/{cache,images,instances}
+install -d -m 0755 /var/lib/infinite-os/{cache,images,instances} /usr/local/libexec /usr/local/lib/infinite-os/scripts
 install -m 0755 "${REPO_ROOT}/bin/infiniteosd-helper" /usr/local/libexec/infiniteosd-helper
 install -m 0755 "${REPO_ROOT}/bin/infiniteos-app" /usr/local/bin/infiniteos-app
+install -m 0755 "${REPO_ROOT}/scripts/provision-guest-desktop.sh" /usr/local/lib/infinite-os/scripts/provision-guest-desktop.sh
 install -m 0644 "${REPO_ROOT}/data/com.zerokit.infiniteos.policy" /usr/share/polkit-1/actions/com.zerokit.infiniteos.policy
 install -m 0644 "${REPO_ROOT}/data/com.zerokit.infiniteos.desktop" /usr/share/applications/com.zerokit.infiniteos.desktop
 
@@ -46,8 +54,8 @@ echo "[4/5] Initializing Incus storage pool if not already configured..."
 if command -v incus >/dev/null 2>&1; then
   usermod -aG incus-admin "${TARGET_USER}" || true
   if ! incus storage show infiniteos-pool >/dev/null 2>&1; then
-    incus admin init --minimal >/dev/null 2>&1 || true
-    incus storage create infiniteos-pool btrfs size=100GiB >/dev/null 2>&1 || true
+    incus admin init --minimal || true
+    incus storage create infiniteos-pool btrfs size=100GiB || true
   fi
 fi
 
