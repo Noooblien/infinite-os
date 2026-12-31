@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "infinite-os"
+version = "0.1.0"
+description = "Goodbye dual boots. Instant Linux OS container switcher with per-OS GB quotas and cgroups v2 host sleep."
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+infiniteos-gui = "infiniteos.app:main"
+
+[tool.setuptools.packages.find]
+include = ["infiniteos*"]

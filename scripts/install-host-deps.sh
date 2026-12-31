@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# One-time host setup for Infinite OS on Ubuntu 24.04+.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+if [[ "$(id -u)" -ne 0 ]]; then
+  echo "Run with sudo: sudo $0"
+  exit 1
+fi
+
+TARGET_USER="${SUDO_USER:-$USER}"
+
+echo "[1/5] Installing host container, filesystem, and nested display packages..."
+apt-get update
+apt-get install -y \
+  incus \
+  btrfs-progs \
+  systemd-container \
+  labwc \
+  xwayland \
+  squashfs-tools \
+  debootstrap \
+  curl \
+  python3-gi \
+  gir1.2-gtk-4.0 \
+  gir1.2-adw-1
+
+echo "[2/5] Installing Infinite OS binaries and polkit rule..."
+install -d -m 0755 /var/lib/infinite-os/{cache,images,instances}
+install -m 0755 "${REPO_ROOT}/bin/infiniteosd-helper" /usr/local/libexec/infiniteosd-helper
+install -m 0755 "${REPO_ROOT}/bin/infiniteos-app" /usr/local/bin/infiniteos-app
+install -m 0644 "${REPO_ROOT}/data/com.zerokit.infiniteos.policy" /usr/share/polkit-1/actions/com.zerokit.infiniteos.policy
+install -m 0644 "${REPO_ROOT}/data/com.zerokit.infiniteos.desktop" /usr/share/applications/com.zerokit.infiniteos.desktop
+
+echo "[3/5] Installing Python package..."
+python3 -m pip install --break-system-packages --no-deps --no-build-isolation "${REPO_ROOT}" >/dev/null 2>&1 || true
+
+echo "[4/5] Initializing Incus storage pool if not already configured..."
+if command -v incus >/dev/null 2>&1; then
+  usermod -aG incus-admin "${TARGET_USER}" || true
+  if ! incus storage show infiniteos-pool >/dev/null 2>&1; then
+    incus admin init --minimal >/dev/null 2>&1 || true
+    incus storage create infiniteos-pool btrfs size=100GiB >/dev/null 2>&1 || true
+  fi
+fi
+
+echo "[5/5] Done. Log out and back in once (for incus-admin group), then launch 'Infinite OS' or run: infiniteos-app"

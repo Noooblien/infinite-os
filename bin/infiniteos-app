@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Launch Infinite OS outside app.slice so host auto-sleep never freezes the switcher.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+export PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
+
+if command -v systemd-run >/dev/null 2>&1; then
+  exec systemd-run --user --scope --slice=infiniteos.slice \
+    --unit="infiniteos-ui-$$" \
+    python3 -m infiniteos.app "$@"
+fi
+
+exec python3 -m infiniteos.app "$@"

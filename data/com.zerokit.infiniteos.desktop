@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Infinite OS
+Comment=Goodbye dual boots. Instant Linux OS container switcher.
+Exec=infiniteos-app
+Icon=utilities-terminal
+Terminal=false
+Type=Application
+Categories=System;Utility;
+Keywords=os;container;kali;arch;switcher;

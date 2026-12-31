@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Locked-down privileged helper for Infinite OS container and quota operations.
+
+Only permits explicit subcommands operating inside /var/lib/infinite-os.
+"""
+
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+from pathlib import Path
+
+DATA_ROOT = Path("/var/lib/infinite-os")
+SAFE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,48}$")
+MIN_ALLOC_GB = 8
+MAX_ALLOC_GB = 250
+MIN_HOST_FREE_GB = 25
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"infiniteosd-helper error: {msg}", file=sys.stderr)
+    raise SystemExit(code)
+
+
+def check_id(os_id: str) -> str:
+    if not SAFE_ID_RE.match(os_id):
+        die(f"invalid os_id {os_id!r}")
+    return os_id
+
+
+def run(cmd: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(cmd, check=check, text=True, capture_output=True)
+
+
+def validate_tar_member(member: tarfile.TarInfo) -> None:
+    norm = posixpath.normpath(member.name)
+    if norm.startswith("/") or norm == ".." or norm.startswith("../"):
+        die(f"unsafe tar member path: {member.name!r}")
+    if member.issym() or member.islnk():
+        link = member.linkname
+        if member.islnk():
+            norm_link = posixpath.normpath(link)
+            if norm_link.startswith("/") or norm_link == ".." or norm_link.startswith("../"):
+                die(f"unsafe hardlink {link!r}")
+        else:
+            parent_dir = posixpath.dirname("/" + norm)
+            resolved = (
+                posixpath.normpath(link)
+                if link.startswith("/")
+                else posixpath.normpath(posixpath.join(parent_dir, link))
+            )
+            if not resolved.startswith("/"):
+                die(f"unsafe symlink escape {link!r}")
+
+
+def cmd_prepare_image(os_id: str, tarball_str: str) -> None:
+    check_id(os_id)
+    tarball = Path(tarball_str).resolve()
+    if not tarball.is_file():
+        die(f"tarball not found: {tarball}")
+
+    img_dir = DATA_ROOT / "images" / os_id
+    squash = img_dir / "rootfs.squashfs"
+    if squash.exists():
+        print(f"Image already prepared at {squash}")
+        return
+
+    unpack_dir = DATA_ROOT / "cache" / f"unpack-{os_id}"
+    if unpack_dir.exists():
+        shutil.rmtree(unpack_dir)
+    unpack_dir.mkdir(parents=True, exist_ok=True)
+    img_dir.mkdir(parents=True, exist_ok=True)
+
+    with tarfile.open(tarball, "r:*") as tf:
+        members = tf.getmembers()
+        for member in members:
+            validate_tar_member(member)
+        tf.extractall(unpack_dir, members=members)
+
+    tmp_squash = img_dir / "rootfs.squashfs.tmp"
+    run(["mksquashfs", str(unpack_dir), str(tmp_squash), "-comp", "zstd", "-noappend"])
+    tmp_squash.replace(squash)
+    shutil.rmtree(unpack_dir, ignore_errors=True)
+    print(f"Prepared {squash}")
+
+
+def cmd_create_quota(os_id: str, gb_str: str) -> None:
+    check_id(os_id)
+    try:
+        gb = int(gb_str)
+    except ValueError:
+        die(f"invalid GB value: {gb_str!r}")
+    if not (MIN_ALLOC_GB <= gb <= MAX_ALLOC_GB):
+        die(f"GB quota must be between {MIN_ALLOC_GB} and {MAX_ALLOC_GB}")
+
+    free_gb = shutil.disk_usage("/").free / (1024**3)
+    if free_gb - gb < MIN_HOST_FREE_GB:
+        die(f"insufficient host free space ({free_gb:.1f} GB free)")
+
+    inst_dir = DATA_ROOT / "instances" / os_id
+    inst_dir.mkdir(parents=True, exist_ok=True)
+    quota_img = inst_dir / "quota.ext4.img"
+    if quota_img.exists():
+        print("already exists")
+        return
+
+    run(["truncate", "-s", f"{gb}G", str(quota_img)])
+    run(["mkfs.ext4", "-F", "-L", f"ios-{os_id[:10]}", str(quota_img)])
+    print(f"Allocated {gb}G sparse quota at {quota_img}")
+
+
+def is_mounted(path: Path) -> bool:
+    proc = run(["mountpoint", "-q", str(path)], check=False)
+    return proc.returncode == 0
+
+
+def cmd_start_container(os_id: str) -> None:
+    check_id(os_id)
+    inst_dir = DATA_ROOT / "instances" / os_id
+    squash = DATA_ROOT / "images" / os_id / "rootfs.squashfs"
+    quota_img = inst_dir / "quota.ext4.img"
+    if not squash.exists() or not quota_img.exists():
+        die("missing prepared image or quota disk")
+
+    lower_dir = inst_dir / "lower"
+    upper_mnt = inst_dir / "upper-mnt"
+    merged_dir = inst_dir / "merged"
+    for d in (lower_dir, upper_mnt, merged_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    if not is_mounted(lower_dir):
+        run(["mount", "-o", "loop,ro", str(squash), str(lower_dir)])
+    if not is_mounted(upper_mnt):
+        run(["mount", "-o", "loop,discard", str(quota_img), str(upper_mnt)])
+
+    upper_dir = upper_mnt / "upper"
+    work_dir = upper_mnt / "work"
+    upper_dir.mkdir(parents=True, exist_ok=True)
+    work_dir.mkdir(parents=True, exist_ok=True)
+
+    if not is_mounted(merged_dir):
+        opts = f"lowerdir={lower_dir},upperdir={upper_dir},workdir={work_dir}"
+        run(["mount", "-t", "overlay", "overlay", "-o", opts, str(merged_dir)])
+
+    nspawn_cmd = [
+        "systemd-nspawn",
+        "-D",
+        str(merged_dir),
+        f"--machine=ios-{os_id}",
+        "--private-users=pick",
+        "--private-users-ownership=auto",
+        "--bind=/dev/dri/renderD128",
+        "--boot",
+    ]
+    proc = subprocess.run(nspawn_cmd, check=False)
+    if proc.returncode != 0:
+        die(f"systemd-nspawn exited with {proc.returncode}", proc.returncode)
+
+
+def cmd_stop_container(os_id: str) -> None:
+    check_id(os_id)
+    run(["machinectl", "poweroff", f"ios-{os_id}"], check=False)
+    inst_dir = DATA_ROOT / "instances" / os_id
+    for mount_pt in (inst_dir / "merged", inst_dir / "upper-mnt", inst_dir / "lower"):
+        if mount_pt.exists() and is_mounted(mount_pt):
+            run(["umount", str(mount_pt)], check=False)
+    print(f"Stopped ios-{os_id}")
+
+
+def cmd_reset_instance(os_id: str) -> None:
+    cmd_stop_container(os_id)
+    inst_dir = DATA_ROOT / "instances" / os_id
+    upper_mnt = inst_dir / "upper-mnt"
+    quota_img = inst_dir / "quota.ext4.img"
+    if not quota_img.exists():
+        die("instance quota disk does not exist")
+    run(["mount", "-o", "loop,discard", str(quota_img), str(upper_mnt)])
+    try:
+        shutil.rmtree(upper_mnt / "upper", ignore_errors=True)
+        shutil.rmtree(upper_mnt / "work", ignore_errors=True)
+        (upper_mnt / "upper").mkdir(exist_ok=True)
+        (upper_mnt / "work").mkdir(exist_ok=True)
+        run(["fstrim", str(upper_mnt)], check=False)
+    finally:
+        run(["umount", str(upper_mnt)], check=False)
+    print(f"Reset {os_id} to clean snapshot.")
+
+
+def cmd_delete_instance(os_id: str) -> None:
+    cmd_stop_container(os_id)
+    inst_dir = DATA_ROOT / "instances" / os_id
+    if inst_dir.exists():
+        shutil.rmtree(inst_dir)
+    print(f"Deleted instance {os_id}.")
+
+
+def main() -> int:
+    if os.geteuid() != 0:
+        die("must be invoked as root via pkexec")
+    if len(sys.argv) < 2:
+        die("missing subcommand")
+
+    action = sys.argv[1]
+    if action == "prepare-image" and len(sys.argv) == 4:
+        cmd_prepare_image(sys.argv[2], sys.argv[3])
+    elif action == "create-quota" and len(sys.argv) == 4:
+        cmd_create_quota(sys.argv[2], sys.argv[3])
+    elif action == "start-container" and len(sys.argv) == 3:
+        cmd_start_container(sys.argv[2])
+    elif action == "stop-container" and len(sys.argv) == 3:
+        cmd_stop_container(sys.argv[2])
+    elif action == "reset-instance" and len(sys.argv) == 3:
+        cmd_reset_instance(sys.argv[2])
+    elif action == "delete-instance" and len(sys.argv) == 3:
+        cmd_delete_instance(sys.argv[2])
+    elif action == "load-binder":
+        run(["modprobe", "binder_linux", "devices=binder,hwbinder,vndbinder"])
+        print("Loaded binder_linux.")
+    else:
+        die(f"unsupported command or arguments: {sys.argv[1:]}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
