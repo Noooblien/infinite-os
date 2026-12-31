@@ -35,7 +35,12 @@ install -m 0644 "${REPO_ROOT}/data/com.zerokit.infiniteos.policy" /usr/share/pol
 install -m 0644 "${REPO_ROOT}/data/com.zerokit.infiniteos.desktop" /usr/share/applications/com.zerokit.infiniteos.desktop
 
 echo "[3/5] Installing Python package..."
-python3 -m pip install --break-system-packages --no-deps --no-build-isolation "${REPO_ROOT}" >/dev/null 2>&1 || true
+install -d -m 0755 /usr/local/lib/infinite-os
+rm -rf /usr/local/lib/infinite-os/infiniteos
+cp -r "${REPO_ROOT}/infiniteos" /usr/local/lib/infinite-os/infiniteos
+if python3 -m pip --version >/dev/null 2>&1; then
+  python3 -m pip install --break-system-packages --no-deps --no-build-isolation "${REPO_ROOT}" >/dev/null 2>&1 || true
+fi
 
 echo "[4/5] Initializing Incus storage pool if not already configured..."
 if command -v incus >/dev/null 2>&1; then

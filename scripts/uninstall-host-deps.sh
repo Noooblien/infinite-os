@@ -31,6 +31,7 @@ fi
 echo "[3/4] Removing installed files, polkit rules, and storage..."
 rm -f /usr/local/libexec/infiniteosd-helper
 rm -f /usr/local/bin/infiniteos-app
+rm -rf /usr/local/lib/infinite-os
 rm -f /usr/share/polkit-1/actions/com.zerokit.infiniteos.policy
 rm -f /usr/share/applications/com.zerokit.infiniteos.desktop
 rm -rf /var/lib/infinite-os
