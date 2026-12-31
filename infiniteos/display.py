@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -41,6 +43,37 @@ def get_x11_socket_path(display_num: str) -> Path:
     return Path(f"/tmp/.X11-unix/X{clean}")
 
 
+def detect_nested_x11_geometry(host_display: str | None = None) -> tuple[int, int]:
+    """Pick a crisp logical WxH for rootful Xwayland instead of its 640x480 default."""
+    target = host_display or os.environ.get("DISPLAY") or ":0"
+    if shutil.which("xrandr") is not None:
+        try:
+            proc = subprocess.run(
+                ["xrandr", "--query"],
+                env={**os.environ, "DISPLAY": target},
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                match = re.search(r"connected primary (\d+)x(\d+)\+", proc.stdout)
+                if match is None:
+                    match = re.search(r"connected (\d+)x(\d+)\+", proc.stdout)
+                if match is not None:
+                    width, height = int(match.group(1)), int(match.group(2))
+                    # On high-DPI laptop panels (e.g. 2880x1800 OLED), target a comfortable
+                    # 1920-wide logical resolution so DPI=96 apps are neither tiny nor blurry.
+                    if width >= 2560 and height > 0:
+                        scaled_h = round(height * (1920 / width))
+                        return 1920, max(1080, scaled_h - (scaled_h % 2))
+                    if width >= 1024 and height >= 600:
+                        return width, height
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return 1920, 1200
+
+
 def build_guest_session_shell_command(
     display_env: dict[str, str],
     desktop_profile: str = "xfce",
@@ -72,14 +105,15 @@ def wait_for_socket(socket_path: Path, timeout_s: float = 8.0, poll_s: float = 0
 
 
 def _terminate_proc(proc: subprocess.Popen[str]) -> None:
-    if proc.poll() is not None:
-        return
-    proc.terminate()
-    try:
-        proc.wait(timeout=3.0)
-    except subprocess.TimeoutExpired:
-        proc.kill()
-        proc.wait(timeout=2.0)
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=2.0)
+    if proc.stderr is not None:
+        proc.stderr.close()
 
 
 def supervise_display_and_guest(
@@ -168,12 +202,22 @@ def build_nested_display_plan(
 
     if picked == "Xwayland" or desktop_profile == "xfce":
         display_num = ":42"
+        width, height = detect_nested_x11_geometry()
         return DisplaySessionPlan(
             compositor="Xwayland",
             runtime_dir=runtime_dir,
             display_env={"DISPLAY": display_num, "XAUTHORITY": ""},
-            launch_argv=("Xwayland", display_num, "-fullscreen", "-ac"),
-            notes="Rootful fullscreen Xwayland window ideal for multi-window XFCE desktops.",
+            launch_argv=(
+                "Xwayland",
+                display_num,
+                "-geometry",
+                f"{width}x{height}",
+                "-dpi",
+                "96",
+                "-fullscreen",
+                "-ac",
+            ),
+            notes=f"Rootful fullscreen Xwayland ({width}x{height}, DPI 96) for multi-window desktops.",
             socket_path=get_x11_socket_path(display_num),
         )
 
